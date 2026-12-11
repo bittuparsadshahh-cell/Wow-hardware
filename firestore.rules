@@ -1,0 +1,57 @@
+rules_version = '2';
+// WOW Hardware — production Firestore rules (role via custom claim `role`: user | seller | admin)
+service cloud.firestore {
+  match /databases/{db}/documents {
+    function signedIn() { return request.auth != null; }
+    function role() { return request.auth.token.role; }
+    function isAdmin() { return signedIn() && role() == 'admin'; }
+    function approvedSeller() { return signedIn() && role() == 'seller' && request.auth.token.approved == true; }
+
+    match /users/{uid} {
+      allow read, write: if signedIn() && (request.auth.uid == uid || isAdmin());
+    }
+    match /sellers/{sid} {
+      allow read: if signedIn();                         // public card fields; keep KYC in /sellerKyc
+      allow create: if signedIn() && request.auth.uid == sid
+        && request.resource.data.status == 'pending' && request.resource.data.tick == false;
+      allow update: if (request.auth.uid == sid
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['status','tick']))
+        || isAdmin();
+    }
+    match /sellerKyc/{sid} {                              // Aadhaar/PAN image URLs — owner + admin only
+      allow create, read: if signedIn() && (request.auth.uid == sid || isAdmin());
+    }
+    match /items/{id} {
+      allow read: if signedIn();
+      allow create: if approvedSeller() && request.resource.data.sellerId == request.auth.uid;
+      allow update, delete: if (approvedSeller() && resource.data.sellerId == request.auth.uid) || isAdmin();
+    }
+    match /posts/{id} {
+      allow read: if signedIn();
+      allow create: if signedIn() && role() == 'user' && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if (signedIn() && resource.data.userId == request.auth.uid) || isAdmin();
+      match /replies/{rid} { allow read: if signedIn(); allow create: if approvedSeller(); }
+    }
+    match /orders/{id} {
+      allow create: if signedIn() && role() == 'user' && request.resource.data.userId == request.auth.uid;
+      allow read: if signedIn() && (resource.data.userId == request.auth.uid
+        || resource.data.sellerId == request.auth.uid
+        || (approvedSeller() && resource.data.sellerId == null) || isAdmin());
+      // Claim lock: accept only while sellerId is still null (use runTransaction / Cloud Function).
+      allow update: if (approvedSeller() && (resource.data.sellerId == null || resource.data.sellerId == request.auth.uid)) || isAdmin()
+        || (signedIn() && resource.data.userId == request.auth.uid && request.resource.data.status in ['cancelled']);
+    }
+    match /messages/{id} {
+      allow create: if signedIn() && request.resource.data.from == request.auth.uid;
+      allow read: if signedIn() && (resource.data.from == request.auth.uid || resource.data.to == request.auth.uid || isAdmin());
+    }
+    match /auditLogs/{id} { allow read: if isAdmin(); allow create: if signedIn(); }
+    match /notices/{id} { allow read: if signedIn(); allow write: if isAdmin(); }
+    match /settings/{id} { allow read: if signedIn(); allow write: if isAdmin(); }
+  }
+}
+// Composite indexes needed:
+// items: (district ASC, cat ASC, sellerTick DESC, created DESC)
+// posts: (district ASC, cat ASC, status ASC, created DESC)
+// orders: (district ASC, cat ASC, status ASC, created DESC), (sellerId ASC, created DESC), (userId ASC, created DESC)
+// Denormalise `sellerTick` + `district` onto each item so "verified first" is a single indexed query.
